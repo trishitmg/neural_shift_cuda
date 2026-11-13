@@ -570,6 +570,145 @@ def _kt_action_cuda(self, y, guide=None, sig=None,
 
 
 # ---------------------------------------------------------------------------
+# DSG-NLM (NEW). The model files compute the DSG denoiser in two passes:
+#   pass 1  D = K e,  a = D^{-1/2}
+#   pass 2  (S x, r = S e) with S = D^{-1/2} K D^{-1/2}, i.e. forward edges
+#           s_d(i) = a_i w_d(i) a_{i+d}; S has K's sparsity and symmetry, so the
+#           SAME accumulate_uz launch (has_inverse rows, box-masked reverse
+#           edge) gives (S x, S e)
+#   u = (S x + (alpha - r) x) / alpha,  alpha = max_spatial r.
+# They call the unpatched `_accumulate` for both passes, so these hooks route
+# them through accumulate_uz + one shift_gather (a_{i+d}), exactly as
+# metropolis_aggregate_fused does for the Metropolis rescaling. No new kernel.
+# ---------------------------------------------------------------------------
+
+class _DsgCudaCache:
+    """Fixed-guide DSG cache. Duck-types the model's DsgCache (s_fwd, box, r,
+    alpha; s_fwd are views of s_all, no copy) and carries the packed
+    (S*B, C, H, W) edges + shift rows, so each cached call is one launch."""
+
+    __slots__ = ("s_fwd", "box", "r", "alpha", "s_all", "shifts_t")
+
+    def __init__(self, s_fwd, box, r, alpha, s_all, shifts_t):
+        self.s_fwd, self.box, self.r, self.alpha = s_fwd, box, r, alpha
+        self.s_all, self.shifts_t = s_all, shifts_t
+
+
+def _dsg_s_edges(w_all: torch.Tensor, shifts_t: torch.Tensor,
+                 D: torch.Tensor) -> torch.Tensor:
+    """Packed forward edges of S: w_all * a_i * a_{i+d}, a = D^{-1/2}."""
+    S, B = shifts_t.size(0), D.size(0)
+    shape = (S, B) + tuple(D.shape[1:])
+    # clamp at `tiny` only to keep rsqrt finite (models do the same)
+    a = D.clamp_min(torch.finfo(D.dtype).tiny).rsqrt()
+    a_nb, _ = shift_gather(a.contiguous(), shifts_t[:, :2].contiguous())
+    s = w_all.view(shape) * a.unsqueeze(0) * a_nb.view(shape)
+    return s.reshape(S * B, *D.shape[1:]).contiguous()
+
+
+def _dsg_core(x: torch.Tensor, w_all: torch.Tensor, shifts_t: torch.Tensor):
+    """(u, D) from pre-masked packed forward edges; two accumulate_uz launches."""
+    x = x.contiguous()
+    _, D = accumulate_uz(x, w_all, shifts_t)              # pass 1: D = K e
+    Sx, r = accumulate_uz(x, _dsg_s_edges(w_all, shifts_t, D), shifts_t)
+    alpha = torch.amax(r, dim=[2, 3], keepdim=True)
+    return (Sx + (alpha - r) * x) / alpha, D
+
+
+def _pack_halfplane(self, w_fwd, ref: torch.Tensor):
+    B, C, H, W = ref.shape
+    S = len(w_fwd)
+    w_all = torch.stack(list(w_fwd), dim=0).reshape(S * B, C, H, W).contiguous()
+    return w_all, _get_shift_tensor(self, ref.device)
+
+
+def _dsg_nlm_cuda(self, x: torch.Tensor, w_fwd, box):
+    """Drop-in for the model's `_dsg_nlm(x, w_fwd, box)`; w_fwd are the
+    head-mixed, box-masked forward edges from the model's `_edge_weights`."""
+    w_all, shifts_t = _pack_halfplane(self, w_fwd, x)
+    if torch.is_grad_enabled() and (w_all.requires_grad or x.requires_grad):
+        # Non-conventional, mirrors metropolis_aggregate(checkpoint_train=True):
+        # recompute both reductions in backward instead of keeping the
+        # (S*B, C, H, W) S-edge tensor alive, so DSG and Metropolis training
+        # carry the same memory/compute trade-off.
+        return grad_checkpoint(_dsg_core, x, w_all, shifts_t, use_reentrant=False)
+    return _dsg_core(x, w_all, shifts_t)
+
+
+def _build_dsg_cache_cuda(self, guide: torch.Tensor, sig=None) -> _DsgCudaCache:
+    """Drop-in for `build_dsg_cache`: one network pass, D, S's edges, r."""
+    w_fwd, box = self._edge_weights(guide, self._normalise_sigma(guide, sig))
+    w_all, shifts_t = _pack_halfplane(self, w_fwd, guide)
+    del w_fwd
+    g = guide.contiguous()
+    _, D = accumulate_uz(g, w_all, shifts_t)
+    s_all = _dsg_s_edges(w_all, shifts_t, D)
+    del w_all
+    _, r = accumulate_uz(g, s_all, shifts_t)
+    S, B = shifts_t.size(0), guide.size(0)
+    s_fwd = list(s_all.view(S, B, *guide.shape[1:]).unbind(0))
+    return _DsgCudaCache(s_fwd, box, r, torch.amax(r, dim=[2, 3], keepdim=True),
+                         s_all, shifts_t)
+
+
+def _dsg_nlm_cached_cuda(self, x: torch.Tensor, dsg_cache):
+    """Drop-in for `DSG_NLM_cached(x, dsg_cache)`: one accumulate_uz launch."""
+    if isinstance(dsg_cache, _DsgCudaCache):
+        s_all, shifts_t = dsg_cache.s_all, dsg_cache.shifts_t
+    else:
+        # A model-built DsgCache: pack it once per cache object (as
+        # _cached_reduction_inputs does for KernelWeightCache).
+        state = getattr(self, "_nekde_dsg_packed_cache", None)
+        if state is None or state[0] is not dsg_cache:
+            s_all, shifts_t = _pack_halfplane(self, dsg_cache.s_fwd, x)
+            self._nekde_dsg_packed_cache = (dsg_cache, s_all, shifts_t)
+        _, s_all, shifts_t = self._nekde_dsg_packed_cache
+    Sx, _ = accumulate_uz(x.contiguous(), s_all, shifts_t)
+    return (Sx + (dsg_cache.alpha - dsg_cache.r) * x) / dsg_cache.alpha
+
+
+def _dsg_active(self, t: torch.Tensor) -> bool:
+    # The model's own _accumulate implements comp_box=True only (the route
+    # fixes it), so the CUDA path is restricted to the same case.
+    return (getattr(self, "use_cuda_shift", True) and t.is_cuda
+            and bool(getattr(self, "comp_box", True)))
+
+
+def install_dsg_hooks(model_cls):
+    """Patch `_dsg_nlm` / `build_dsg_cache` / `DSG_NLM_cached` when the class
+    defines them (2-pass DSG model files); a no-op for older files."""
+    original_dsg = getattr(model_cls, "_dsg_nlm", None)
+    if original_dsg is None or getattr(model_cls, "_cuda_dsg_installed", False):
+        return model_cls
+
+    def patched_dsg_nlm(self, x, w_fwd, box):
+        if _dsg_active(self, x):
+            return _dsg_nlm_cuda(self, x, w_fwd, box)
+        return original_dsg(self, x, w_fwd, box)
+
+    model_cls._dsg_nlm = patched_dsg_nlm
+
+    original_build = getattr(model_cls, "build_dsg_cache", None)
+    original_cached = getattr(model_cls, "DSG_NLM_cached", None)
+    if original_build is not None and original_cached is not None:
+        def patched_build_dsg_cache(self, guide, sig=None):
+            if _dsg_active(self, guide):
+                return _build_dsg_cache_cuda(self, guide, sig)
+            return original_build(self, guide, sig)
+
+        def patched_dsg_nlm_cached(self, x, dsg_cache):
+            if _dsg_active(self, x):
+                return _dsg_nlm_cached_cuda(self, x, dsg_cache)
+            return original_cached(self, x, dsg_cache)
+
+        model_cls.build_dsg_cache = patched_build_dsg_cache
+        model_cls.DSG_NLM_cached = patched_dsg_nlm_cached
+
+    model_cls._cuda_dsg_installed = True
+    return model_cls
+
+
+# ---------------------------------------------------------------------------
 # Public installer
 # ---------------------------------------------------------------------------
 
@@ -657,6 +796,9 @@ def install_cuda_shift(model_cls):
                         return_D=return_D, apply_Dinv=apply_Dinv)
 
     model_cls._KT_action = patched_kt_action
+
+    # Post-hoc DSG_NLM (2-pass model files) no longer goes through `forward`.
+    install_dsg_hooks(model_cls)
 
     model_cls._cuda_shift_installed = True
     return model_cls

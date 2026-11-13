@@ -245,6 +245,122 @@ def _forward_legacy(self, x, guide=None, sig=None):
     return _aggregate(self, x, values, shift_tensor, weight_kind)
 
 
+# ---------------------------------------------------------------------------
+# DSG-NLM (SYMM_FORWARD / DSG_NLM / build_dsg_cache / DSG_NLM_cached).
+#
+# The 2-pass model files build S = D^{-1/2} K D^{-1/2} from forward()'s cache
+# dict and assume it holds POSITIVE weights. Under this patch that cache holds
+# log-weights for the exp head (weight_kind == "log"), so those methods must be
+# routed here. Edges of S are s_ij = w_ij / sqrt(d_i d_j) <= 1 (d_i, d_j >= w_ij),
+# so for the log head S is formed in log space and exponentiated with no
+# overflow, keeping the overflow-safety of the normalized forward path.
+# ---------------------------------------------------------------------------
+
+class _NECTRDsgCudaCache:
+    """Fixed-guide DSG cache: packed S edges, shift rows, one_hat = S e, its
+    sup and D. Only the patched DSG_NLM_cached reads it."""
+
+    __slots__ = ("s_all", "shift_tensor", "one_hat", "sup", "D")
+
+    def __init__(self, s_all, shift_tensor, one_hat, sup, D):
+        self.s_all, self.shift_tensor = s_all, shift_tensor
+        self.one_hat, self.sup, self.D = one_hat, sup, D
+
+
+def _dsg_edges(self, x: torch.Tensor, reference: torch.Tensor, sig):
+    """Packed forward edges of S, the shift rows and log D (one network pass)."""
+    guide = self.pre_activation(reference, sigma=sig)
+    _, shift_tensor = _get_shift_tensor(self, x.device)
+    values, weight_kind = _gather_and_weight(self, guide, shift_tensor)
+    if weight_kind in ("positive", "log"):
+        _, log_d = normalized_accumulate_uz(
+            x.contiguous(), values, shift_tensor,
+            log_weights=(weight_kind == "log"),
+            return_log_degree=True, validate=True)
+    else:
+        # Unspecified-sign heads: D <= 0 gives NaN here exactly as sqrt(D)
+        # does in the released SYMM_FORWARD.
+        _, degree = accumulate_uz(x.contiguous(), values, shift_tensor)
+        log_d = degree.log()
+    S, B = shift_tensor.size(0), x.size(0)
+    shape = (S, B) + tuple(log_d.shape[1:])
+    log_a = -0.5 * log_d
+    log_a_nb, _ = shift_gather(log_a.contiguous(), shift_tensor[:, :2].contiguous())
+    log_scale = (log_a.unsqueeze(0) + log_a_nb.view(shape)).reshape(S * B, *log_d.shape[1:])
+    if weight_kind == "log":
+        s = torch.exp(values + log_scale)        # masked -inf -> 0
+    else:
+        s = values * torch.exp(log_scale)
+    return s.contiguous(), shift_tensor, log_d
+
+
+def _symm_forward_cuda(self, x, reference=None, sig=None):
+    """(U, D) of SYMM_FORWARD: D, then (S x, one_hat = S e) in one launch."""
+    s, shift_tensor, log_d = _dsg_edges(
+        self, x, x if reference is None else reference, sig)
+    Sx, one_hat = accumulate_uz(x.contiguous(), s, shift_tensor)
+    sup = torch.amax(one_hat, dim=[2, 3], keepdim=True)
+    # D in float64 as the patched forward returns it (see _aggregate).
+    return (Sx + (sup - one_hat) * x) / sup, log_d.to(torch.float64).exp()
+
+
+def _build_dsg_cache_cuda(self, guide, sig=None) -> _NECTRDsgCudaCache:
+    s, shift_tensor, log_d = _dsg_edges(self, guide, guide, sig)
+    _, one_hat = accumulate_uz(guide.contiguous(), s, shift_tensor)
+    return _NECTRDsgCudaCache(s, shift_tensor, one_hat,
+                              torch.amax(one_hat, dim=[2, 3], keepdim=True),
+                              log_d.to(torch.float64).exp())
+
+
+def _dsg_nlm_cached_cuda(self, x, dsg_cache: _NECTRDsgCudaCache):
+    Sx, _ = accumulate_uz(x.contiguous(), dsg_cache.s_all, dsg_cache.shift_tensor)
+    U = (Sx + (dsg_cache.sup - dsg_cache.one_hat) * x) / dsg_cache.sup
+    return U, dsg_cache.D
+
+
+def _dsg_patch_active(self) -> bool:
+    return (getattr(self, "use_cuda_shift", False)
+            and getattr(self, "model_type", "concat") == "concat")
+
+
+def _install_dsg(nectr_cls):
+    """Patch the DSG entry points that exist on the class (both NECTR files'
+    DSG_NLM route through SYMM_FORWARD, so it needs no patch of its own)."""
+    original_symm = getattr(nectr_cls, "SYMM_FORWARD", None)
+    if original_symm is not None:
+        @functools.wraps(original_symm)
+        def patched_symm_forward(self, x, reference, sig=None):
+            _lazy_init(self)
+            if _dsg_patch_active(self):
+                return _symm_forward_cuda(self, x, reference, sig)
+            return original_symm(self, x, reference, sig=sig)
+
+        nectr_cls.SYMM_FORWARD = patched_symm_forward
+
+    original_build = getattr(nectr_cls, "build_dsg_cache", None)
+    original_cached = getattr(nectr_cls, "DSG_NLM_cached", None)
+    if original_build is not None and original_cached is not None:
+        @functools.wraps(original_build)
+        def patched_build_dsg_cache(self, guide, sig=None):
+            _lazy_init(self)
+            if _dsg_patch_active(self):
+                return _build_dsg_cache_cuda(self, guide, sig)
+            return original_build(self, guide, sig)
+
+        @functools.wraps(original_cached)
+        def patched_dsg_nlm_cached(self, x, guide=None, sig=None, dsg_cache=None):
+            _lazy_init(self)
+            if isinstance(dsg_cache, _NECTRDsgCudaCache):
+                return _dsg_nlm_cached_cuda(self, x, dsg_cache)
+            if dsg_cache is None and _dsg_patch_active(self):
+                # one-off guide: SYMM_FORWARD is cheaper than building a cache
+                return self.SYMM_FORWARD(x, x if guide is None else guide, sig=sig)
+            return original_cached(self, x, guide=guide, sig=sig, dsg_cache=dsg_cache)
+
+        nectr_cls.build_dsg_cache = patched_build_dsg_cache
+        nectr_cls.DSG_NLM_cached = patched_dsg_nlm_cached
+
+
 def install_cuda_shift(nectr_cls):
     """Patch an official ``NECTR_denoiser`` or legacy batched ``nekre``.
 
@@ -294,6 +410,8 @@ def install_cuda_shift(nectr_cls):
             return original_forward(
                 self, x, reference=reference, sig=sig,
                 cache=cache, store_cache=store_cache)
+
+        _install_dsg(nectr_cls)
 
     nectr_cls.forward = patched_forward
     return nectr_cls

@@ -6,10 +6,11 @@ Why a separate installer
 The DSG file swaps the roles of two methods relative to v2/v3/v4:
 
   * ``forward``  is now the DSG-NLM DENOISER (the trained operator). It runs the
-    guide network ONCE via ``build_weight_cache`` and then drives THREE
-    row-stochastic NLM matvecs through ``forward_cached``. It is pure
-    orchestration (sqrt, spatial amax, elementwise) around those matvecs and
-    MUST stay in Python -- there is no shift/reduction work in it to fuse.
+    guide network ONCE (``_edge_weights``) and hands the edges to ``_dsg_nlm``,
+    which makes TWO symmetric reductions: D = K e, then (S x, S e) with
+    S = D^{-1/2} K D^{-1/2}. ``forward`` itself is orchestration and stays in
+    Python; ``_dsg_nlm`` is the reduction hook. (Older files ran THREE
+    row-stochastic matvecs through ``forward_cached`` instead.)
 
   * ``NLM``      is now the row-stochastic operator W x = D^{-1} K x -- the body
     that used to be ``forward`` in v2/v3/v4, and the thing the CUDA path in
@@ -23,17 +24,20 @@ three-pass structure. So this installer routes:
     forward_cached -> _forward_cached_cuda   (fixed-guide cached matvec, one reduction launch)
     _KT_action     -> _kt_action_cuda        (adjoint; K = K^T so no new kernel)
 
-and leaves ``forward`` untouched. Because the DSG ``forward`` calls
-``build_weight_cache`` (whose internal degree pass and the subsequent two
-matvecs all go through ``forward_cached``), the denoiser's heavy work runs on
-the CUDA cached path automatically, while the single guide-network evaluation
-stays where it belongs (torch ops on the GPU).
+    _dsg_nlm / build_dsg_cache / DSG_NLM_cached
+                   -> install_dsg_hooks (two accumulate_uz launches + one
+                      shift_gather; cached call = one launch)
+
+and leaves ``forward`` untouched, so the denoiser's two reductions run on the
+CUDA path while the single guide-network evaluation stays where it belongs
+(torch ops on the GPU). For older 3-pass files (no ``_dsg_nlm``) the
+``forward_cached`` patch accelerates the denoiser instead.
 
 No new CUDA kernels
 -------------------
-None are required. The DSG denoiser is fixed arithmetic wrapped around NLM
-matvecs, and those matvecs are already ``normalized_accumulate_uz`` /
-``accumulate_uz``. Every implementation function is imported unchanged from
+None are required. The DSG denoiser is fixed arithmetic wrapped around
+symmetric reductions, and those are already ``accumulate_uz`` (the D^{-1/2}
+edge rescaling needs one ``shift_gather``, as in metropolis_aggregate_fused). Every implementation function is imported unchanged from
 ``nekde_drunet_attn_patch`` -- this file only re-wires which method each
 replaces.
 
@@ -63,6 +67,7 @@ from .nekde_drunet_attn_patch import (
     _forward_cuda,
     _forward_cached_cuda,
     _kt_action_cuda,
+    install_dsg_hooks,
 )
 
 
@@ -70,8 +75,9 @@ def install_cuda_shift(model_cls):
     """Monkey-patch the DSG NeKDeDRUNetAttn class to use neural_shift_cuda.
 
     Idempotent. Patches ``NLM`` (operator), ``forward_cached`` (fixed-guide
-    matvec) and ``_KT_action`` (adjoint); deliberately does NOT patch
-    ``forward`` (the DSG denoiser), which orchestrates the cached matvecs.
+    matvec), ``_KT_action`` (adjoint) and the DSG hooks (``_dsg_nlm``,
+    ``build_dsg_cache``, ``DSG_NLM_cached``); deliberately does NOT patch
+    ``forward`` (the DSG denoiser), which orchestrates them.
     """
     if getattr(model_cls, "_cuda_shift_installed", False):
         return model_cls
@@ -147,6 +153,9 @@ def install_cuda_shift(model_cls):
                         return_D=return_D, apply_Dinv=apply_Dinv)
 
     model_cls._KT_action = patched_kt_action
+
+    # ---- 2-pass DSG denoiser (forward -> _dsg_nlm) and its fixed-guide cache ----
+    install_dsg_hooks(model_cls)
 
     model_cls._cuda_shift_installed = True
     return model_cls

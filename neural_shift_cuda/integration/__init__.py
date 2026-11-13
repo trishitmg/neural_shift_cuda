@@ -78,7 +78,8 @@ Classic nekre model:
 from .nekde_drunet_attn_patch import install_cuda_shift as install_cuda_shift_attn
 
 # NeKDe DSG variant (forward = DSG denoiser, operator lives in NLM). Reuses the
-# base CUDA fns but patches NLM / forward_cached / _KT_action, not forward.
+# base CUDA fns but patches NLM / forward_cached / _KT_action and the 2-pass
+# DSG hooks (_dsg_nlm / build_dsg_cache / DSG_NLM_cached), not forward.
 from .nekde_dsg_drunet_attn_patch import install_cuda_shift as install_cuda_shift_dsg_attn
 
 # GADSD (per-channel accumulate_uz_scalar path, doubly-stochastic)
