@@ -347,15 +347,30 @@ def _install_dsg(nectr_cls):
                 return _build_dsg_cache_cuda(self, guide, sig)
             return original_build(self, guide, sig)
 
+        # The model files differ in argument order and return contract:
+        #   (x, guide=None, sig=None, dsg_cache=None) -> (U, D)   older files
+        #   (x, dsg_cache=None, sig=None, guide=None) -> U        current files
+        #     (a tensor in the cache slot is taken as the guide there)
+        # so arguments are bound with the original's own signature, only this
+        # patch's cache is intercepted, and everything else (no cache, a
+        # model-built cache, a guide in the cache slot) goes to the original,
+        # whose no-cache branch calls DSG_NLM -> the patched SYMM_FORWARD.
+        cached_sig = inspect.signature(original_cached)
+        cached_params = list(cached_sig.parameters)
+        # Non-conventional: the return contract is read off the parameter order
+        # (the only difference between the two released signatures).
+        cached_returns_tuple = not (len(cached_params) > 2
+                                    and cached_params[2] == "dsg_cache")
+
         @functools.wraps(original_cached)
-        def patched_dsg_nlm_cached(self, x, guide=None, sig=None, dsg_cache=None):
+        def patched_dsg_nlm_cached(self, *args, **kwargs):
             _lazy_init(self)
+            bound = cached_sig.bind(self, *args, **kwargs)
+            dsg_cache = bound.arguments.get("dsg_cache")
             if isinstance(dsg_cache, _NECTRDsgCudaCache):
-                return _dsg_nlm_cached_cuda(self, x, dsg_cache)
-            if dsg_cache is None and _dsg_patch_active(self):
-                # one-off guide: SYMM_FORWARD is cheaper than building a cache
-                return self.SYMM_FORWARD(x, x if guide is None else guide, sig=sig)
-            return original_cached(self, x, guide=guide, sig=sig, dsg_cache=dsg_cache)
+                U, D = _dsg_nlm_cached_cuda(self, bound.arguments[cached_params[1]], dsg_cache)
+                return (U, D) if cached_returns_tuple else U
+            return original_cached(self, *args, **kwargs)
 
         nectr_cls.build_dsg_cache = patched_build_dsg_cache
         nectr_cls.DSG_NLM_cached = patched_dsg_nlm_cached
@@ -397,19 +412,27 @@ def install_cuda_shift(nectr_cls):
             raise TypeError(
                 "NECTR patch expected either the legacy batched forward or "
                 "the official reference/cache/store_cache forward contract")
+        # NECTR_unet_models' forward also takes return_D (default True).
+        has_return_D = "return_D" in parameters
+        return_D_default = (parameters["return_D"].default
+                            if has_return_D else True)
 
         @functools.wraps(original_forward)
         def patched_forward(self, x, reference=None, sig=None, cache=None,
-                            store_cache=False):
+                            store_cache=False, return_D=return_D_default):
             _lazy_init(self)
             if (getattr(self, "use_cuda_shift", False)
                     and getattr(self, "model_type", "concat") == "concat"):
-                return _forward_official(
+                out = _forward_official(
                     self, x, reference=reference, sig=sig,
                     cache=cache, store_cache=store_cache)
+                if store_cache or return_D:
+                    return out
+                return out[0], None
+            extra = {"return_D": return_D} if has_return_D else {}
             return original_forward(
                 self, x, reference=reference, sig=sig,
-                cache=cache, store_cache=store_cache)
+                cache=cache, store_cache=store_cache, **extra)
 
         _install_dsg(nectr_cls)
 
