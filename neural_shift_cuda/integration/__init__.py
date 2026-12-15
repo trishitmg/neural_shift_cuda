@@ -67,6 +67,17 @@ takes an extra per-shift analytic descriptor argument):
     from NKD_mp_moments import NeKDeMetropolisMoments
     install_cuda_shift_metropolis_moments(NeKDeMetropolisMoments)
 
+NECTR-backbone DSG / Metropolis NKD ports (NKD_dsg_proj / NKD_dsg_unet and
+NKD_mp_proj / NKD_mp_unet; batched pair head over the half-plane):
+
+    from neural_shift_cuda.integration import install_cuda_shift_dsg_nectr
+    from NKD_dsg_proj import NeKDeDsgProj
+    install_cuda_shift_dsg_nectr(NeKDeDsgProj)
+
+    from neural_shift_cuda.integration import install_cuda_shift_metropolis_nectr
+    from NKD_mp_proj import NeKDeMetropolisProj
+    install_cuda_shift_metropolis_nectr(NeKDeMetropolisProj)
+
 Classic nekre model:
 
     from neural_shift_cuda.integration import install_cuda_shift_nekre
@@ -101,6 +112,8 @@ from .nectr_patch import install_cuda_shift as install_cuda_shift_nectr
 from .nkd_metropolis_attn_patch import install_cuda_shift as install_cuda_shift_metropolis
 from .nkd_metropolis_rp_attn_patch import install_cuda_shift as install_cuda_shift_metropolis_rp
 from .nkd_metropolis_dss_attn_patch import install_cuda_shift as install_cuda_shift_metropolis_dss
+from .nkd_nectr_patch import install_cuda_shift_dsg as install_cuda_shift_dsg_nectr
+from .nkd_nectr_patch import install_cuda_shift_metropolis as install_cuda_shift_metropolis_nectr
 
 __all__ = [
     "install_cuda_shift_attn",
@@ -116,4 +129,6 @@ __all__ = [
     "install_cuda_shift_metropolis",
     "install_cuda_shift_metropolis_rp",
     "install_cuda_shift_metropolis_dss",
+    "install_cuda_shift_dsg_nectr",
+    "install_cuda_shift_metropolis_nectr",
 ]
