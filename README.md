@@ -34,7 +34,7 @@ reusing fixed-reference weight caches where the model provides them.
 | SAND | `install_cuda_shift_metropolis_dss` | Forthcoming |
 | Metro-SSD | `install_cuda_shift_metropolis` | [OpenReview manuscript](https://openreview.net/forum?id=BIaYwsXw57) |
 | DSG-SSD | `install_cuda_shift_dsg_attn` | [OpenReview manuscript](https://openreview.net/forum?id=BIaYwsXw57) |
-| NECTR-DRUNet-Attn | `install_cuda_shift_attn` | OpenReview manuscript](https://openreview.net/forum?id=BIaYwsXw57) |
+| NECTR-DRUNet-Attn | `install_cuda_shift_attn` | [OpenReview manuscript](https://openreview.net/forum?id=BIaYwsXw57) |
 | NECTR-light | `install_cuda_shift_nectr` | [Paper](https://arxiv.org/abs/2607.23347) · [Code](https://github.com/arghyasinha/nectr) |
 | NECTR-UNet | `install_cuda_shift_nectr` | [Paper](https://arxiv.org/abs/2607.23347) · [Code](https://github.com/arghyasinha/nectr) |
 
